@@ -120,10 +120,25 @@ class TimeZestClient:
     async def post(self, path: str, body: Any) -> Any:
         return await self.request("POST", path, body=body)
 
-    async def request(self, method: str, path: str, params: dict[str, Any] | None = None, body: Any = None) -> Any:
+    async def request(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        *,
+        json_body: Any = None,
+        headers: dict[str, str] | None = None,
+        side_effect: bool = False,
+        **_unused: Any,
+    ) -> Any:
+        """Generic call; spec-generated tools pass json_body and the spec path ("/agents")."""
+        if json_body is not None and body is None:
+            body = json_body
+        extra_headers = dict(headers or {})
         url = f"{self.base_url}/{path.strip('/')}"
         query = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
-        headers = {"Authorization": f"Bearer {self._credentials.api_token}", "Accept": "application/json"}
+        headers = {**extra_headers, "Authorization": f"Bearer {self._credentials.api_token}", "Accept": "application/json"}
         started = time.monotonic()
         attempt = 0
         while True:
@@ -146,7 +161,7 @@ class TimeZestClient:
 
             # 429 is refused before processing, so any method may retry it; other
             # failures are retried only for reads, so a write never runs twice.
-            retryable = status == 429 or (method == "GET" and (status == 0 or status >= 500))
+            retryable = status == 429 or (method == "GET" and not side_effect and (status == 0 or status >= 500))
             if retryable and attempt < _MAX_RETRIES:
                 delay = _retry_delay(resp, attempt)
                 if time.monotonic() - started + delay < _CALL_BUDGET_SECONDS:
