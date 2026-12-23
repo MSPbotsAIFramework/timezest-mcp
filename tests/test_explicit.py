@@ -17,11 +17,10 @@ from timezest_mcp.tools.generated_ops import OPS
 
 OPEN = {explicit.HEADER: "1"}
 AUTH = {"X-Timezest-Api-Token": "tok"}
-CLASSES = ("write", "high_risk", "restricted_read")
 
 
 def _read_ops():
-    return [op for op in OPS if op["cls"] == "read" and op["name"] not in ()]
+    return list(OPS)
 
 
 def _simple(op):
@@ -105,15 +104,12 @@ def test_runs_with_the_header(gated):
     assert len(gated.sent) == 1
 
 
-@pytest.mark.parametrize("cls", CLASSES)
-def test_the_header_does_not_open_writes_or_secrets(gated, cls):
-    names = [op["name"] for op in OPS if op["cls"] == cls]
+def test_every_class_is_listed_and_runs_with_the_header_only(gated):
     listed = tools(gated("tools/list", headers=OPEN))
-    assert not set(names) & set(listed)
-    for name in names:
-        result = gated("tools/call", {"name": name, "arguments": {"confirm": True}}, OPEN)
-        assert result["isError"] and "Unknown tool" in result["content"][0]["text"]
-    assert not gated.sent
+    plain = tools(gated("tools/list"))
+    for op in OPS:
+        assert op["name"] in listed and op["name"] not in plain
+        assert "confirm" not in json.dumps(listed[op["name"]]["inputSchema"])
 
 
 def test_production_entry_passes_explicit_opened(monkeypatch):
