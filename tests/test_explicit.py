@@ -1,0 +1,123 @@
+# Copyright 2026 MSPbots.ai
+# SPDX-License-Identifier: Apache-2.0
+"""Generated tools shipped switched off, over HTTP as a gateway or the Context Engine calls this server.
+
+Offline: httpx.AsyncClient.send is replaced, so no request leaves the process.
+"""
+import json
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+
+from timezest_mcp.__main__ import build_http_app
+from timezest_mcp.server import create_mcp_server
+from timezest_mcp.tools import explicit
+from timezest_mcp.tools.generated_ops import OPS
+
+OPEN = {explicit.HEADER: "1"}
+AUTH = {"X-Timezest-Api-Token": "tok"}
+
+
+def _read_ops():
+    return list(OPS)
+
+
+def _simple(op):
+    return not any(p.get("req") for p in op["params"]) and not (op.get("body") and op["body"].get("req"))
+
+
+@pytest.fixture
+def rpc(monkeypatch):
+    sent = []
+
+    async def send(client, request, **kw):
+        sent.append(request)
+        return httpx.Response(200, json={"data": [], "items": [], "ok": True}, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    clients = []
+
+    def make(grant):
+        client = TestClient(build_http_app(create_mcp_server(check_grant=grant)))
+        client.__enter__()
+        clients.append(client)
+
+        def call(method, params=None, headers=None):
+            r = client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+                headers={"Accept": "application/json, text/event-stream", **AUTH, **(headers or {})},
+            )
+            assert r.status_code == 200, r.text
+            body = r.text
+            if r.headers.get("content-type", "").startswith("text/event-stream"):
+                body = next(line[5:] for line in body.splitlines() if line.startswith("data:"))
+            return json.loads(body)["result"]
+
+        call.sent = sent
+        return call
+
+    make.sent = sent
+    yield make
+    for c in clients:
+        c.__exit__(None, None, None)
+
+
+@pytest.fixture
+def gated(rpc):
+    return rpc(explicit.opened)
+
+
+def tools(result):
+    return {t["name"]: t for t in result["tools"]}
+
+
+def test_listing_without_the_header_is_unchanged(rpc, gated):
+    plain = tools(rpc(None)("tools/list"))
+    assert tools(gated("tools/list")) == plain
+    assert not set(plain) & {op["name"] for op in _read_ops()}
+
+
+def test_listed_only_with_the_header(gated):
+    before = tools(gated("tools/list"))
+    after = tools(gated("tools/list", headers=OPEN))
+    new = set(after) - set(before)
+    assert new == {op["name"] for op in _read_ops()} and new
+    assert all(after[n]["_meta"][explicit.MARK] is True for n in new)
+    assert {n: after[n] for n in before} == before
+    assert set(tools(gated("tools/list"))) == set(before)
+
+
+def test_refused_without_the_header_and_nothing_sent(gated):
+    for op in _read_ops()[:5]:
+        refused = gated("tools/call", {"name": op["name"], "arguments": {}})
+        assert refused["isError"] and "Unknown tool" in refused["content"][0]["text"]
+    assert not gated.sent
+
+
+def test_runs_with_the_header(gated):
+    op = next((o for o in _read_ops() if _simple(o)), None)
+    assert op is not None
+    result = gated("tools/call", {"name": op["name"], "arguments": {}}, OPEN)
+    assert not result.get("isError"), result
+    assert len(gated.sent) == 1
+
+
+def test_every_class_is_listed_and_runs_with_the_header_only(gated):
+    listed = tools(gated("tools/list", headers=OPEN))
+    plain = tools(gated("tools/list"))
+    for op in OPS:
+        assert op["name"] in listed and op["name"] not in plain
+        assert "confirm" not in json.dumps(listed[op["name"]]["inputSchema"])
+
+
+def test_production_entry_passes_explicit_opened(monkeypatch):
+    from timezest_mcp import __main__ as entry
+
+    seen = {}
+    monkeypatch.setattr(entry, "create_mcp_server", lambda settings=None, check_grant=None: seen.setdefault("grant", check_grant))
+    monkeypatch.setattr(entry, "build_http_app", lambda mcp: None)
+    monkeypatch.setattr("uvicorn.run", lambda *a, **k: None)
+    entry.main()
+    assert seen["grant"] is explicit.opened

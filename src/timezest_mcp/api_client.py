@@ -33,6 +33,12 @@ _MAX_BACKOFF_SECONDS = 20.0
 # Whole-call budget including retries; the gateway times a tool call out at 120s.
 _CALL_BUDGET_SECONDS = 100.0
 
+WRITE_UNKNOWN = (
+    "Result unknown: the change may already have been carried out. "
+    "Check in TimeZest first; do not run it again before that."
+)
+WRITE_NOT_RUN = "Not carried out: TimeZest is rate limiting (HTTP 429). Nothing was changed. Wait a moment, then it can be sent again."
+
 # One connection pool for the process. It never holds credentials: the
 # Authorization header is built per request from the caller's own token, so
 # sharing the pool across tenants is safe.
@@ -90,7 +96,18 @@ class TimeZestError(Exception):
         self.message = message
         super().__init__(f"TimeZest API error {status_code}: {message}")
 
+    # Set for a change (anything but a GET): the call is sent once and its outcome is worded for that.
+    write = False
+    refused = False
+
     def to_envelope(self) -> str:
+        if self.write:
+            if self.status_code == 429:
+                return error_envelope("rate_limited", WRITE_NOT_RUN, True)
+            if not self.refused:
+                return error_envelope("upstream_error", WRITE_UNKNOWN, False)
+            code, _ = classify_status(self.status_code)
+            return error_envelope(code, self.message, False)
         code, retryable = classify_status(self.status_code)
         return error_envelope(code, self.message, retryable)
 
@@ -120,10 +137,26 @@ class TimeZestClient:
     async def post(self, path: str, body: Any) -> Any:
         return await self.request("POST", path, body=body)
 
-    async def request(self, method: str, path: str, params: dict[str, Any] | None = None, body: Any = None) -> Any:
+    async def request(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        *,
+        json_body: Any = None,
+        headers: dict[str, str] | None = None,
+        side_effect: bool = False,
+        **_unused: Any,
+    ) -> Any:
+        """Generic call; spec-generated tools pass json_body and the spec path ("/agents")."""
+        if json_body is not None and body is None:
+            body = json_body
+        extra_headers = dict(headers or {})
+        is_write = method.upper() != "GET" or side_effect
         url = f"{self.base_url}/{path.strip('/')}"
         query = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
-        headers = {"Authorization": f"Bearer {self._credentials.api_token}", "Accept": "application/json"}
+        headers = {**extra_headers, "Authorization": f"Bearer {self._credentials.api_token}", "Accept": "application/json"}
         started = time.monotonic()
         attempt = 0
         while True:
@@ -146,7 +179,7 @@ class TimeZestClient:
 
             # 429 is refused before processing, so any method may retry it; other
             # failures are retried only for reads, so a write never runs twice.
-            retryable = status == 429 or (method == "GET" and (status == 0 or status >= 500))
+            retryable = status == 429 or (not is_write and (status == 0 or status >= 500))
             if retryable and attempt < _MAX_RETRIES:
                 delay = _retry_delay(resp, attempt)
                 if time.monotonic() - started + delay < _CALL_BUDGET_SECONDS:
@@ -154,11 +187,21 @@ class TimeZestClient:
                     await asyncio.sleep(delay)
                     continue
             if error is not None:
+                error.write = is_write
                 raise error
             assert resp is not None
             if resp.status_code >= 400:
-                raise TimeZestError(resp.status_code, _error_message(resp, path))
-            return _parse_body(resp)
+                err = TimeZestError(resp.status_code, _error_message(resp, path))
+                err.write = is_write
+                err.refused = 400 <= resp.status_code < 500 and resp.status_code not in (408, 429)
+                raise err
+            data = _parse_body(resp)
+            if is_write and (resp.status_code >= 300 or data is None or (isinstance(data, dict) and "raw_response" in data)):
+                # a redirect, an empty answer or one that is not JSON confirms nothing
+                err = TimeZestError(resp.status_code, "Unconfirmed answer to a change")
+                err.write = True
+                raise err
+            return data
 
 
 def _retry_delay(resp: httpx.Response | None, attempt: int) -> float:
